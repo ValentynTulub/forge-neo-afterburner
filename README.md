@@ -28,6 +28,10 @@ Open **Settings → MSI Afterburner**, select a mode and click **Apply settings*
 
 ### Power limit (SDK)
 
+This example shows **Power limit (SDK)** set to **50%**. The two CLI profile slots can stay unset in this mode.
+
+![Forge Neo settings with Power limit (SDK) selected, the slider at 50% and both CLI slots unset](docs/images/afterburner-settings.png)
+
 Choose a percentage supported by your card. For example, 70% of a 285 W reference limit is about 200 W. This is a ceiling, not a prediction of actual consumption.
 
 - Reads the current Power Limit from Afterburner's MACM v2 control memory. If the current value is already at or below the target, it leaves it alone.
