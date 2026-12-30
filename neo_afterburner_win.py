@@ -28,7 +28,7 @@ register = bind(user, "RegisterWindowMessageW", UINT, LPCWSTR)
 post = bind(user, "PostMessageW", BOOL, HWND, UINT, ct.c_size_t, ct.c_ssize_t)
 
 EXE = Path(r"C:\Program Files (x86)\MSI Afterburner\MSIAfterburner.exe")
-# MACMSharedMemory.h, v2.x. Only map the header and first GPU up to PowerLimitDef.
+# MACMSharedMemory.h, v2.x. Offsets in DWORDs. Bound the view before accessing GPU entries.
 HEADER = 9
 COMMAND = 8
 POWER = HEADER + 43
@@ -62,30 +62,50 @@ def locked():
             release(mutex)
 
 
+def layout(data):
+    signature, version, size, count, stride, master = data[:6]
+    if signature != 0x4D41434D or version >> 16 != 2 or size != HEADER * 4:
+        raise RuntimeError("Uninitialized or unsupported MACM header")
+    if not (1 <= count <= 32 and 0 <= master < count and
+            ct.sizeof(PREFIX) - size <= stride <= 65536 and stride % 4 == 0):
+        raise RuntimeError("Invalid MACM layout")
+    return count, stride // 4, master
+
+
 @contextmanager
 def mapping(access):
     with handle(open_map(access, False, "MACMSharedMemory")) as obj:
-        addr = map_view(obj, access, 0, 0, ct.sizeof(PREFIX))
+        header = map_view(obj, READ, 0, 0, HEADER * 4)
+        if not header:
+            raise ct.WinError(ct.get_last_error())
+        try:
+            with locked():
+                dims = layout((ct.c_int32 * HEADER).from_address(header))
+        finally:
+            unmap(header)
+        count, stride, _ = dims
+        view = ct.c_int32 * (POWER + 4 + (count - 1) * stride)
+        addr = map_view(obj, access, 0, 0, ct.sizeof(view))
         if not addr:
             raise ct.WinError(ct.get_last_error())
         try:
-            yield PREFIX.from_address(addr)
+            yield view.from_address(addr), dims
         finally:
             unmap(addr)
 
 
-def validate(data):
-    signature, version, size, count, stride, master = data[:6]
-    if signature != 0x4D41434D or version >> 16 != 2 or size != HEADER * 4:
-        raise RuntimeError("Uninitialized or unsupported MACM header")
-    if count != 1 or master != 0 or stride < ct.sizeof(PREFIX) - size:
-        raise RuntimeError("Power limit mode requires exactly one MACM GPU")
-    if not data[HEADER] & 0x400:
-        raise RuntimeError("Power limit control unavailable")
-    current, low, high, default = data[POWER:POWER + 4]
+def validate(data, dims):
+    count, stride, master = dims
+    if layout(data) != dims or len(data) < POWER + 4 + (count - 1) * stride:
+        raise RuntimeError("MACM layout changed or truncated")
+    supported = [i for i in range(count) if data[HEADER + i * stride] & 0x400]
+    if supported != [master]:
+        raise RuntimeError("Select the sole power-capable GPU as MACM master")
+    power = POWER + master * stride
+    current, low, high, default = data[power:power + 4]
     if not (0 <= low <= current <= high and low <= default <= high and current > 0):
         raise RuntimeError("Unexpected MACM power limit values")
-    return current
+    return current, power
 
 
 def exchange(expected=None, target=None, on_sent=None):
@@ -93,18 +113,18 @@ def exchange(expected=None, target=None, on_sent=None):
     deadline = time.monotonic() + 5
     pending = False
     notified = False
-    with mapping(READ | WRITE) as data:
+    with mapping(READ | WRITE) as (data, dims):
         while True:
             with locked():
-                current = validate(data)
+                current, power = validate(data, dims)
                 if not data[COMMAND]:
                     if pending or target is None:
                         return current
                     if current != expected:
                         raise RuntimeError(f"Power limit changed to {current}%, leaving it alone")
-                    if not data[POWER + 1] <= target <= data[POWER + 2]:
+                    if not data[power + 1] <= target <= data[power + 2]:
                         raise ValueError(f"{target}% outside the GPU's supported range")
-                    data[POWER] = target
+                    data[power] = target
                     data[COMMAND] = FLUSH
                     pending = True
                     if on_sent:
