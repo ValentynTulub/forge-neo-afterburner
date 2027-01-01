@@ -13,7 +13,8 @@ if sys.platform == "win32":
 
 
 log = logging.getLogger("forge-neo-afterburner")
-OFF, POWER, PROFILES = "Off", "Power limit (SDK)", "Saved profiles (CLI)"
+# Keep the stored radio value so existing Forge configurations continue to work.
+OFF, SDK, PROFILES = "Off", "Power limit (SDK)", "Saved profiles (CLI)"
 SLOTS = ["Unset", "1", "2", "3", "4", "5"]
 SECTION = ("neo_afterburner", "MSI Afterburner")
 
@@ -23,9 +24,15 @@ def settings():
         shared.opts.add_option("neo_ab_" + key, shared.OptionInfo(
             default, label, component, args, section=SECTION, restrict_api=True))
 
-    add("mode", OFF, "During generation", gr.Radio, choices=[OFF, POWER, PROFILES])
-    add("limit", 70, "SDK • Power limit (%)", gr.Slider, minimum=1, maximum=100, step=1,
-        info="Only lowers the limit. Restores the previous percentage after generation.")
+    add("mode", OFF, "During generation", gr.Radio,
+        choices=[(OFF, OFF), ("Power / Temp limits (SDK)", SDK), (PROFILES, PROFILES)],
+        info="SDK only lowers checked limits and restores them after generation.")
+    add("power_enabled", True, "SDK • Change Power Limit", gr.Checkbox)
+    add("limit", 70, "Power Limit (%)", gr.Slider, minimum=1, maximum=100, step=1)
+    add("temp_enabled", False, "SDK • Change Temp Limit", gr.Checkbox,
+        info="Unlink the limits in Afterburner first. Your priority setting stays unchanged.")
+    add("temp_limit", 70, "Temp Limit (°C)", gr.Slider, minimum=1, maximum=100, step=1,
+        info="Use a target supported by your GPU. Leave both boxes unchecked to skip changes.")
     add("quiet", "Unset", "CLI • Generation profile", gr.Dropdown, choices=SLOTS)
     add("restore", "Unset", "CLI • Return profile", gr.Dropdown, choices=SLOTS,
         info="Uses a fixed saved slot. Unsaved adjustments will be lost.")
@@ -34,29 +41,15 @@ def settings():
 def begin(arm):
     opts = shared.opts
     mode = getattr(opts, "neo_ab_mode", OFF)
-    if mode == POWER:
-        limit = int(opts.neo_ab_limit)
-        if not 1 <= limit <= 100:
-            raise ValueError("Invalid power limit")
-        old = bridge.exchange()
-        if old <= limit:
-            return None
-
-        def restore():
-            actual = bridge.exchange(limit, old)
-            if actual != old:
-                raise RuntimeError(f"Expected {old}%, read back {actual}%")
-            log.info("Restored power limit to %s%%", old)
-
-        actual = bridge.exchange(old, limit, on_sent=lambda: arm(restore))
-        if actual == old:
-            arm(None)
-            log.warning("Afterburner did not apply %s%%", limit)
-            return None
-        if actual != limit:
-            log.warning("Requested %s%%, read back %s%%. Check Afterburner.", limit, actual)
-            return
-        log.info("Power limit %s%% -> %s%%", old, limit)
+    if mode == SDK:
+        targets = {}
+        if getattr(opts, "neo_ab_power_enabled", True):
+            targets["power"] = int(opts.neo_ab_limit)
+        if getattr(opts, "neo_ab_temp_enabled", False):
+            targets["temperature"] = int(opts.neo_ab_temp_limit)
+        if any(not 1 <= value <= 100 for value in targets.values()):
+            raise ValueError("Invalid SDK limit")
+        bridge.lower_limits(targets, arm)
         return
 
     if mode == PROFILES:

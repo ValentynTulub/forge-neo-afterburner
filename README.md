@@ -1,6 +1,6 @@
 # Forge Neo Afterburner
 
-Lower the GPU power limit during image generation in [Stable Diffusion WebUI Forge Neo](https://github.com/Haoming02/sd-webui-forge-classic/tree/neo) on Windows. Requires MSI Afterburner running in the same desktop session. SDK mode has been tested during generation on an RTX 4070 Ti with MACM 2.3. Restoration after Interrupt still needs verification.
+Temporarily lower the GPU power limit, temperature target or both during image generation in [Stable Diffusion WebUI Forge Neo](https://github.com/Haoming02/sd-webui-forge-classic/tree/neo) on Windows. Requires MSI Afterburner running in the same desktop session.
 
 **Off by default.** No pip dependencies, background service, scheduled tasks or elevation requests from the extension.
 
@@ -26,19 +26,31 @@ git clone https://github.com/ValentynTulub/forge-neo-afterburner.git
 
 Open **Settings → MSI Afterburner**, select a mode and click **Apply settings**. Use a trusted local WebUI. These settings affect the host GPU for all workloads.
 
-### Power limit (SDK)
+### Power / Temp limits (SDK)
 
-This example shows **Power limit (SDK)** set to **50%**. The two CLI profile slots can stay unset in this mode.
+In Afterburner, **unlink Power Limit and Temp Limit** to control them independently. Keep your preferred priority setting. The extension writes neither the link nor the priority setting. In Forge, choose **Power / Temp limits (SDK)** and select the limits to change. No saved profiles are needed.
 
-![Forge Neo settings with Power limit (SDK) selected, the slider at 50% and both CLI slots unset](docs/images/afterburner-settings.png)
+| Change Power Limit | Change Temp Limit | During generation |
+| --- | --- | --- |
+| Yes | No | Lower only the power limit (%) |
+| No | Yes | Lower only the temperature target (°C) |
+| Yes | Yes | Apply both limits in one SDK command |
+| No | No | Skip SDK access |
 
-Choose a percentage supported by your card. For example, 70% of a 285 W reference limit is about 200 W. This is a ceiling, not a prediction of actual consumption.
+For example, if your limits are 100% and 71°C, checking only **Change Temp Limit** and selecting 68°C leaves power at 100% and requests 71°C again when generation ends. The temperature setting is a target, not a guarantee of the measured GPU temperature.
 
-- Reads the current Power Limit from Afterburner's MACM v2 control memory. If the current value is already at or below the target, it leaves it alone.
-- Changes just the power field and asks Afterburner to apply the control settings. Linked controls such as temperature may follow Afterburner's own settings. Avoid editing or staging other changes during generation.
-- Waits for readback. On exit, requests the original percentage only if the current value still matches the requested target. A manual change to a different percentage takes precedence.
-- Requires writable MACM access. Afterburner may list multiple adapters, but **exactly one** must support power limit control and it must be the master GPU in Afterburner. If none or several qualify, or the master is different, generation continues without a change.
-- The bridge checks the adapter count and entry size under the MACM lock before accessing the selected entry. It rejects invalid or changing layouts and out-of-range targets. No profile slots are needed.
+Existing SDK configurations keep their power percentage and start with only **Change Power Limit** checked. The temperature slider starts at 70°C and has no effect until enabled.
+
+- Each selected limit is only lowered. If it is already at or below the target, the extension leaves it alone. At the end, it restores each changed value only if it still matches the requested target. Manually changing one limit does not prevent restoration of the other.
+- Temperature control requires MACM 2.1 or later. If Afterburner reports linked limits, the extension skips requests that include temperature. Power-only mode retains Afterburner's native linking behavior.
+- For each selected control, exactly one adapter must support it and that adapter must be the Afterburner master. The extension checks the layout and supported ranges before writing. If one requested change fails validation, neither is sent. Check the Forge console for warnings.
+
+<details>
+<summary>Earlier power-only interface (before the two checkboxes)</summary>
+
+![Previous Forge Neo settings with Power limit (SDK) at 50%](docs/images/afterburner-settings.png)
+
+</details>
 
 ### Saved profiles (CLI)
 
@@ -48,13 +60,15 @@ The CLI uses the standard path `C:\Program Files (x86)\MSI Afterburner\MSIAfterb
 
 ## Scope and first run
 
-1. Note your original Power Limit in Afterburner. Keep Afterburner running.
-2. Try a long enough txt2img batch to observe the slider during generation and after it finishes. Repeat with img2img and **Interrupt**. Check the Forge console for warnings.
+1. Note both limits and the priority in Afterburner. Keep Afterburner running.
+2. Try a long enough txt2img batch to observe both sliders during generation and after it finishes. Repeat with img2img and **Interrupt**. Check the Forge console for warnings.
 3. Switch to **Off** and apply settings to disable future changes. If a restore fails, reapply your normal settings manually.
 
 The extension wraps Neo's [process_images_inner](https://github.com/Haoming02/sd-webui-forge-classic/blob/neo/modules/processing.py) in a Python context manager. Cleanup runs when that call returns or raises, including when an interrupt unwinds the call. Nested calls share a single change. Separate calls within a script may switch more than once. Model loading before this function, Extras and custom pipelines bypassing it are outside the scope.
 
 If communication fails, generation continues. A pending command may still apply after a timeout. A forced process exit, driver reset, closing Afterburner, or another controller modifying the GPU can prevent restoration. Check Afterburner manually in those cases. Avoid running multiple Forge instances controlling the same GPU.
+
+The original power-only mode was tested during generation on an RTX 4070 Ti with MACM 2.3. The new temperature and combined modes have mock coverage only. Run `python -m unittest discover -s tests` on Windows with Python 3.11+ to run the tests without accessing the GPU.
 
 ## Implementation references
 

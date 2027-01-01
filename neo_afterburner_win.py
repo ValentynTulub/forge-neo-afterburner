@@ -1,5 +1,6 @@
 """Windows bridge for an existing MSI Afterburner instance. No elevation."""
 import ctypes as ct
+import logging
 import subprocess
 import time
 from contextlib import contextmanager
@@ -32,7 +33,14 @@ EXE = Path(r"C:\Program Files (x86)\MSI Afterburner\MSIAfterburner.exe")
 HEADER = 9
 COMMAND = 8
 POWER = HEADER + 43
-PREFIX = ct.c_int32 * (POWER + 4)
+THERMAL = HEADER + 55
+FLAGS = 6
+LINK_THERMAL = 0x4
+LIMITS = {
+    "power": (POWER, 0x400, 0x20000),
+    "temperature": (THERMAL, 0x2000, 0x20001),
+}
+log = logging.getLogger("forge-neo-afterburner")
 FLUSH = 0x00AB0001
 READ, WRITE = 4, 2
 
@@ -67,7 +75,7 @@ def layout(data):
     if signature != 0x4D41434D or version >> 16 != 2 or size != HEADER * 4:
         raise RuntimeError("Uninitialized or unsupported MACM header")
     if not (1 <= count <= 32 and 0 <= master < count and
-            ct.sizeof(PREFIX) - size <= stride <= 65536 and stride % 4 == 0):
+            (POWER + 4 - HEADER) * 4 <= stride <= 65536 and stride % 4 == 0):
         raise RuntimeError("Invalid MACM layout")
     return count, stride // 4, master
 
@@ -84,7 +92,9 @@ def mapping(access):
         finally:
             unmap(header)
         count, stride, _ = dims
-        view = ct.c_int32 * (POWER + 4 + (count - 1) * stride)
+        # MACM 2.0 entries can end before the temperature fields.
+        prefix = min(stride, THERMAL + 4 - HEADER)
+        view = ct.c_int32 * (HEADER + prefix + (count - 1) * stride)
         addr = map_view(obj, access, 0, 0, ct.sizeof(view))
         if not addr:
             raise ct.WinError(ct.get_last_error())
@@ -94,41 +104,51 @@ def mapping(access):
             unmap(addr)
 
 
-def validate(data, dims):
+def validate(data, dims, key):
     count, stride, master = dims
-    if layout(data) != dims or len(data) < POWER + 4 + (count - 1) * stride:
+    offset, flag, version = LIMITS[key]
+    if layout(data) != dims or len(data) < offset + 4 + (count - 1) * stride:
         raise RuntimeError("MACM layout changed or truncated")
-    supported = [i for i in range(count) if data[HEADER + i * stride] & 0x400]
+    if data[1] < version or HEADER + stride < offset + 4:
+        raise RuntimeError(f"MACM does not support the {key} limit")
+    supported = [i for i in range(count) if data[HEADER + i * stride] & flag]
     if supported != [master]:
-        raise RuntimeError("Select the sole power-capable GPU as MACM master")
-    power = POWER + master * stride
-    current, low, high, default = data[power:power + 4]
+        raise RuntimeError(f"Only the master GPU must support the {key} limit")
+    field = offset + master * stride
+    current, low, high, default = data[field:field + 4]
     if not (0 <= low <= current <= high and low <= default <= high and current > 0):
-        raise RuntimeError("Unexpected MACM power limit values")
-    return current, power
+        raise RuntimeError(f"Unexpected MACM {key} limit values")
+    return field
 
 
-def exchange(expected=None, target=None, on_sent=None):
-    """Compare and set under the SDK mutex, then wait outside it for readback."""
+def _exchange(keys, plan, on_sent=None):
+    """Plan and validate all changes under one lock, then send one FLUSH."""
     deadline = time.monotonic() + 5
     pending = False
     notified = False
     with mapping(READ | WRITE) as (data, dims):
         while True:
             with locked():
-                current, power = validate(data, dims)
                 if not data[COMMAND]:
-                    if pending or target is None:
+                    fields = {key: validate(data, dims, key) for key in keys}
+                    current = {key: data[pos] for key, pos in fields.items()}
+                    if pending:
                         return current
-                    if current != expected:
-                        raise RuntimeError(f"Power limit changed to {current}%, leaving it alone")
-                    if not data[power + 1] <= target <= data[power + 2]:
-                        raise ValueError(f"{target}% outside the GPU's supported range")
-                    data[power] = target
+                    if "temperature" in fields and data[FLAGS] & LINK_THERMAL:
+                        raise RuntimeError("Unlink Temp Limit and Power Limit in Afterburner first")
+                    changes = plan(current, dims)
+                    if not changes:
+                        return current
+                    for key, value in changes.items():
+                        pos = fields[key]
+                        if type(value) is not int or not data[pos + 1] <= value <= data[pos + 2]:
+                            raise ValueError(f"{key} limit {value} outside the GPU's supported range")
+                    for key, value in changes.items():
+                        data[fields[key]] = value
                     data[COMMAND] = FLUSH
                     pending = True
                     if on_sent:
-                        on_sent()
+                        on_sent(current, changes, dims)
             if pending and not notified:
                 # SDK notification accelerates the next hardware polling cycle.
                 notified = True
@@ -139,6 +159,56 @@ def exchange(expected=None, target=None, on_sent=None):
             if time.monotonic() >= deadline:
                 raise TimeoutError("Afterburner did not clear the MACM command in 5 seconds")
             time.sleep(0.05)
+
+
+def exchange(expected=None, target=None, on_sent=None):
+    """Keep the original power-only compare-and-set API for standalone callers."""
+    def plan(current, dims):
+        if target is None:
+            return {}
+        if current["power"] != expected:
+            raise RuntimeError("Power limit changed, leaving it alone")
+        return {"power": target}
+
+    sent = (lambda *_: on_sent()) if on_sent else None
+    return _exchange(["power"], plan, sent)["power"]
+
+
+def lower_limits(targets, arm):
+    """Save only limits actually lowered. Arm cleanup before waiting for readback."""
+    if not targets:
+        return
+
+    def lower(current, dims):
+        return {key: value for key, value in targets.items() if value < current[key]}
+
+    def sent(before, changed, original_dims):
+        def restore():
+            wanted = {}
+
+            def select(current, dims):
+                if dims != original_dims:
+                    raise RuntimeError("MACM adapter layout changed during generation")
+                for key, applied in changed.items():
+                    if current[key] == applied:
+                        wanted[key] = before[key]
+                    elif current[key] != before[key]:
+                        log.warning("Leaving manually changed %s limit at %s", key, current[key])
+                return wanted
+
+            actual = _exchange(changed, select)
+            for key, value in wanted.items():
+                if actual[key] != value:
+                    raise RuntimeError(f"Expected {key} limit {value}, read back {actual[key]}")
+            log.info("Restored limits: %s", wanted)
+
+        arm(restore)
+        log.info("Requested limits: %s (previously %s)", changed, before)
+
+    actual = _exchange(targets, lower, sent)
+    for key, target in targets.items():
+        if actual[key] > target:
+            log.warning("Requested %s limit %s, read back %s", key, target, actual[key])
 
 
 def profile(slot, on_sent=None):
